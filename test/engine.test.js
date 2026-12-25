@@ -106,6 +106,7 @@ test('随机 4000 次操作后账目始终一致', () => {
     const u = 'abc'[r(3)];
     try {
       if (r(6) === 0) { const o = e.q(`SELECT id FROM orders WHERE user_id=? AND status='open' LIMIT 1`).get(u); if (o) e.cancel(u, o.id); }
+      else if (r(5) === 0) trades += e.placeMarket({ userId: u, marketId: 'm', action: r(2) ? 'buy' : 'sell', outcome: r(2) ? 'yes' : 'no', price: 1 + r(99), qty: 1 + r(80), budget: 1 + r(4000) }).trades.length;
       else trades += put(u, r(2) ? 'buy' : 'sell', r(2) ? 'yes' : 'no', 1 + r(99), 1 + r(60), { ioc: r(4) === 0 }).trades.length;
     } catch (x) { if (!(x instanceof RuleError)) throw x; }
     if (i % 100 === 0) ok();
@@ -113,4 +114,72 @@ test('随机 4000 次操作后账目始终一致', () => {
   assert.ok(trades > 500); ok();
   e.propose('admin', 'm', 'yes', 'x'); at(5000); e.finalize('admin', 'm'); ok();
   assert.equal(['a', 'b', 'c'].reduce((t, u) => t + e.balance(`user:${u}:available`), 0), 300_000);
+});
+
+test('市价买入：按预算逐档成交，不超预算、不超最差价格、不留挂单', () => {
+  const { e, put, bal, ok } = setup();
+  put('a', 'buy', 'no', 50, 10); put('a', 'buy', 'no', 40, 10); put('a', 'buy', 'no', 20, 10);
+  const mk = (x) => e.placeMarket({ userId: 'b', marketId: 'm', action: 'buy', outcome: 'yes', price: 60, ...x });
+  const r = mk({ budget: 1000 });
+  assert.deepEqual(r.trades.map((t) => [t.yesPrice, t.qty]), [[50, 10], [60, 8]]);
+  assert.equal(r.order.cost, 980); assert.equal(r.order.qty, 18); assert.equal(r.order.status, 'filled'); assert.equal(bal('b'), 100_000 - 980); ok();
+  assert.equal(mk({ budget: 1000 }).order.qty, 2);
+  rule(() => mk({ budget: 1000 }), /没有可以成交/); rule(() => mk({ budget: 100_001 }), /积分不足/);
+  for (const b of [0, -5, 1.5, undefined, '100']) rule(() => mk({ budget: b }), /花费/);
+  assert.equal(e.q(`SELECT COUNT(*) n FROM orders WHERE user_id='b' AND status='open'`).get().n, 0); ok();
+});
+test('市价买入能花光全部积分；重复提交只算一次', () => {
+  const { e, put, bal, ok } = setup();
+  put('a', 'buy', 'no', 90, 1000); put('c', 'buy', 'no', 50, 1900);
+  const x = { userId: 'b', marketId: 'm', action: 'buy', outcome: 'yes', price: 99, budget: 100_000, clientId: 'k' };
+  const one = e.placeMarket(x); assert.equal(bal('b'), 0); assert.equal(one.order.qty, 2800);
+  assert.equal(e.placeMarket(x).order.id, one.order.id); assert.equal(one.order.cost, 100_000); ok();
+});
+test('市价卖出：没成交的份额解冻；不与自己成交；管理员和截止后不能下单', () => {
+  const { e, put, bal, ok, at } = setup();
+  put('a', 'buy', 'yes', 60, 10); put('b', 'buy', 'no', 40, 10); put('c', 'buy', 'yes', 55, 4);
+  const mk = (x) => e.placeMarket({ userId: 'a', marketId: 'm', action: 'sell', outcome: 'yes', price: 50, qty: 10, ...x });
+  const r = mk({}); assert.equal(r.order.cost, 220); assert.equal(r.order.remaining, 6); assert.equal(r.order.status, 'cancelled');
+  assert.equal(bal('a'), 100_000 - 600 + 220);
+  assert.deepEqual({ ...e.q(`SELECT qty,reserved FROM positions WHERE user_id='a' AND outcome='yes'`).get() }, { qty: 6, reserved: 0 });
+  rule(() => mk({ qty: 7 }), /份额不足/); put('a', 'buy', 'yes', 52, 1); rule(() => mk({ qty: 1 }), /自己的挂单/);
+  rule(() => mk({ userId: 'admin', action: 'buy', budget: 100 }), /管理员/); at(10_000); rule(() => mk({ qty: 1 }), /停止交易/); ok();
+});
+function grouped(exclusive = true) {
+  const s = setup();
+  s.e.addGroup({ id: 'g', title: 'G', category: 'x', rules: 'r', closesAt: 10_000, exclusive, options: ['p', 'q', 'r'].map((x) => ({ id: x, label: x })) });
+  s.on = (userId, marketId, outcome, price, qty) => s.e.place({ userId, marketId, action: 'buy', outcome, price, qty });
+  return s;
+}
+test('多选项事件：整组录入，只有一个选项成立', () => {
+  const { e, on, bal, ok, at } = grouped();
+  on('a', 'p', 'yes', 60, 10); on('b', 'p', 'no', 40, 10); on('a', 'q', 'yes', 30, 10); on('b', 'q', 'no', 70, 10);
+  rule(() => e.propose('admin', 'p', 'yes', 'x'), /整组/);
+  rule(() => e.proposeGroup('a', 'g', 'p', 'x'), /管理员/); rule(() => e.proposeGroup('admin', 'g', 'm', 'x'), /请选择结果/);
+  assert.equal(e.market('p').status, 'open');
+  e.proposeGroup('admin', 'g', 'p', '依据'); assert.deepEqual(e.options('g').map((o) => o.result), ['yes', 'no', 'no']);
+  e.appeal('a', 'q', '不对'); at(1200);
+  rule(() => e.finalizeGroup('admin', 'g'), /未处理/); assert.equal(e.market('p').status, 'proposed'); rule(() => e.finalize('admin', 'p'), /整组/);
+  e.proposeGroup('admin', 'g', 'p', '复核'); at(1400); e.finalizeGroup('admin', 'g');
+  assert.equal(bal('a'), 100_000 - 900 + 1000); assert.equal(bal('b'), 100_000 - 1100 + 1000); ok();
+});
+test('多选项事件：都不成立、整组作废、分别判定', () => {
+  for (const [w, out] of [['none', 'no'], ['void', 'void']]) { const { e, on, ok, at } = grouped(); on('a', 'p', 'yes', 60, 10); on('b', 'p', 'no', 40, 10); e.proposeGroup('admin', 'g', w, 'x'); at(1200); e.finalizeGroup('admin', 'g'); assert.ok(e.options('g').every((o) => o.result === out && o.status === 'settled')); ok(); }
+  const { e, ok, at } = grouped(false); rule(() => e.proposeGroup('admin', 'g', 'p', 'x'), /分别/);
+  e.propose('admin', 'p', 'yes', 'x'); at(1200); e.finalize('admin', 'p'); assert.equal(e.market('q').status, 'open'); ok();
+  const add = (labels) => e.addGroup({ id: 'h', title: 'H', category: 'x', rules: 'r', closesAt: 10_000, exclusive: true, options: labels.map((l, i) => ({ id: `h${i}`, label: l })) });
+  rule(() => add(['a']), /2 到 40/); rule(() => add(['a', 'a']), /重复/); assert.equal(e.q(`SELECT COUNT(*) n FROM groups WHERE id='h'`).get().n, 0);
+});
+test('走势只在价格变化时记录，并补上区间开头和当前点', () => {
+  const { e, put, at } = setup();
+  put('a', 'buy', 'yes', 40, 5); put('b', 'buy', 'no', 50, 5); at(2000); e.samplePrices(); at(3000); e.samplePrices();
+  put('c', 'buy', 'yes', 48, 5); at(4000); e.samplePrices();
+  assert.deepEqual(e.history('m'), [[2000, 45], [4000, 49], [4000, 49]]); at(6000);
+  assert.deepEqual(e.history('m', 5000), [[5000, 49], [6000, 49]]);
+});
+test('收益合计：估值与结算后都正确', () => {
+  const { e, put, at } = setup();
+  put('a', 'buy', 'yes', 60, 10); put('b', 'buy', 'no', 40, 10); let p = e.profits(); assert.equal(p.get('a').profit, 0); assert.equal(p.get('b').profit, 0);
+  put('c', 'buy', 'yes', 70, 1); put('c', 'buy', 'no', 20, 1); p = e.profits(); assert.equal(p.get('a').profit, 150); assert.equal(p.get('b').profit, -150); assert.equal(p.get('c').profit, 0);
+  e.propose('admin', 'm', 'yes', 'x'); at(1200); e.finalize('admin', 'm'); p = e.profits(); assert.equal(p.get('a').profit, 400); assert.equal(p.get('b').profit, -400);
 });

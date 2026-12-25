@@ -5,7 +5,7 @@ export const lokaReady = () => { const c = lokaConfig(); return !!(c.url && c.se
 
 export function buildTopic(m) {
   return `请估计下面这个事件最终被判定为「是」的概率。
-事件：${m.title}
+事件：${m.title}${m.label ? `\n这是多选项事件中的一个选项，只判断「${m.label}」这个选项是否成立。` : ''}
 判定规则：${m.rules}
 截止时间：${new Date(m.closes_at).toISOString()}
 要求：prediction.point_estimate 必须是 0 到 100 之间的数字，表示判定为「是」的概率；prediction.unit 必须是 "%"；prediction.rationale 说明主要依据。请根据事实独立判断，不要引用任何预测市场或博彩赔率。`;

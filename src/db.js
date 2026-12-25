@@ -18,6 +18,9 @@ export function openDb(path) {
     CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
     CREATE TABLE IF NOT EXISTS admin_log (
       id INTEGER PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), action TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS groups (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL, rules TEXT NOT NULL,
+      closes_at INTEGER NOT NULL, exclusive INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS markets (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL, rules TEXT NOT NULL,
       closes_at INTEGER NOT NULL, anchor INTEGER,
@@ -67,7 +70,19 @@ export function openDb(path) {
       status TEXT NOT NULL CHECK (status IN ('running','done','failed')),
       probability REAL, detail TEXT, error TEXT, started_at INTEGER NOT NULL, finished_at INTEGER);
     CREATE INDEX IF NOT EXISTS forecasts_market ON forecasts(market_id, id);
+    CREATE TABLE IF NOT EXISTS prices (
+      market_id TEXT NOT NULL REFERENCES markets(id), at INTEGER NOT NULL, price REAL NOT NULL, PRIMARY KEY (market_id, at)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS comments (
+      id INTEGER PRIMARY KEY, topic TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id),
+      body TEXT NOT NULL, at INTEGER NOT NULL, removed_by TEXT REFERENCES users(id));
+    CREATE INDEX IF NOT EXISTS comments_topic ON comments(topic, id);
     CREATE TABLE IF NOT EXISTS source_switches (id TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
   `);
+  // 旧数据库补上后来新增的列。
+  const add = (table, column, type) => { if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`); };
+  add('markets', 'group_id', 'TEXT REFERENCES groups(id)'); add('markets', 'label', 'TEXT');
+  add('orders', 'type', `TEXT NOT NULL DEFAULT 'limit'`); add('orders', 'cost', 'INTEGER');
+  db.exec(`CREATE INDEX IF NOT EXISTS markets_group ON markets(group_id);
+    UPDATE markets SET category='财经' WHERE category='宏观'; UPDATE markets SET category='其他' WHERE category IN ('本站专属','聚合事件');`);
   return db;
 }

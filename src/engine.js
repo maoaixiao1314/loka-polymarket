@@ -46,11 +46,23 @@ export class Engine {
       if (grant) this.post('grant', id, [[ISSUER, -grant], [avail(id), grant]]);
     });
   }
-  addMarket({ id, title, category, rules, closesAt, anchor = null }) {
+  addMarket({ id, title, category, rules, closesAt, anchor = null, groupId = null, label = null }) {
     if (closesAt <= this.now()) fail('截止时间必须晚于现在');
-    this.q('INSERT INTO markets (id,title,category,rules,closes_at,anchor) VALUES (?,?,?,?,?,?)')
-      .run(id, title, category, rules, closesAt, anchor);
+    this.q('INSERT INTO markets (id,title,category,rules,closes_at,anchor,group_id,label) VALUES (?,?,?,?,?,?,?,?)')
+      .run(id, title, category, rules, closesAt, anchor, groupId, label);
   }
+  // 多选项事件：每个选项是一个独立的「是 / 否」盘口，各自托管、各自对账。
+  // exclusive 表示最多只有一个选项成立，结果必须整组一起录入。
+  addGroup({ id, title, category, rules, closesAt, exclusive, options }) {
+    if (options.length < 2 || options.length > 40) fail('选项需为 2 到 40 个');
+    if (new Set(options.map((o) => o.label)).size !== options.length) fail('选项名称不能重复');
+    this.tx(() => {
+      this.q('INSERT INTO groups VALUES (?,?,?,?,?,?)').run(id, title, category, rules, closesAt, exclusive ? 1 : 0);
+      for (const o of options) this.addMarket({ title: `${title}：${o.label}`, rules, closesAt, ...o, category, groupId: id });
+    });
+  }
+  group(id) { return this.q('SELECT * FROM groups WHERE id=?').get(String(id)) ?? fail('找不到这个事件'); }
+  options(groupId) { return this.q('SELECT * FROM markets WHERE group_id=? ORDER BY rowid').all(groupId); }
   market(id) { return this.q('SELECT * FROM markets WHERE id=?').get(String(id)) ?? fail('找不到这个事件'); }
   user(id) { return this.q('SELECT * FROM users WHERE id=?').get(String(id)) ?? fail('找不到这个用户'); }
 
@@ -64,19 +76,30 @@ export class Engine {
 
   // ---- 下单与撮合 ----
   // 四种委托统一成「是」的买卖盘：买是/卖否 = bid，卖是/买否 = ask。
-  place({ userId, marketId, action, outcome, price, qty, ioc = false, clientId = null }) {
+  checkOrder({ action, outcome, price }) {
     if (!['buy', 'sell'].includes(action)) fail('请选择买入或卖出');
     if (!['yes', 'no'].includes(outcome)) fail('请选择「是」或「否」');
     if (!Number.isInteger(price) || price < 1 || price > 99) fail('价格需在 0.01 到 0.99 之间');
+  }
+  checkTrader(userId, marketId) {
+    if (this.user(userId).role === 'admin') fail('管理员负责裁决结果，不能参与交易');
+    const m = this.market(marketId);
+    if (m.status !== 'open' || m.closes_at <= this.now()) fail('这个事件已停止交易');
+  }
+  bestMaker(dir) {
+    return dir === 'bid'
+      ? this.q(`SELECT * FROM orders WHERE market_id=? AND status='open' AND dir='ask' AND yes_price<=? ORDER BY yes_price ASC, id ASC LIMIT 1`)
+      : this.q(`SELECT * FROM orders WHERE market_id=? AND status='open' AND dir='bid' AND yes_price>=? ORDER BY yes_price DESC, id ASC LIMIT 1`);
+  }
+  place({ userId, marketId, action, outcome, price, qty, ioc = false, clientId = null }) {
+    this.checkOrder({ action, outcome, price });
     if (!Number.isInteger(qty) || qty < 1 || qty > 100_000) fail('数量需为 1 到 100,000 的整数');
     return this.tx(() => {
       if (clientId) {
         const dup = this.q('SELECT * FROM orders WHERE user_id=? AND client_id=?').get(userId, clientId);
         if (dup) return { order: dup, trades: [], selfTrade: false };
       }
-      if (this.user(userId).role === 'admin') fail('管理员负责裁决结果，不能参与交易');
-      const m = this.market(marketId);
-      if (m.status !== 'open' || m.closes_at <= this.now()) fail('这个事件已停止交易');
+      this.checkTrader(userId, marketId);
       const dir = (action === 'buy') === (outcome === 'yes') ? 'bid' : 'ask';
       const yesPrice = outcome === 'yes' ? price : 100 - price;
       if (action === 'sell') this.move(userId, marketId, outcome, 0, qty);
@@ -84,10 +107,7 @@ export class Engine {
         VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(clientId, userId, marketId, action, outcome, price, dir, yesPrice, qty, qty, this.now()).lastInsertRowid);
       if (action === 'buy') this.post('reserve', id, [[avail(userId), -price * qty], [held(userId), price * qty]]);
 
-      const best = dir === 'bid'
-        ? this.q(`SELECT * FROM orders WHERE market_id=? AND status='open' AND dir='ask' AND yes_price<=? ORDER BY yes_price ASC, id ASC LIMIT 1`)
-        : this.q(`SELECT * FROM orders WHERE market_id=? AND status='open' AND dir='bid' AND yes_price>=? ORDER BY yes_price DESC, id ASC LIMIT 1`);
-      const taker = this.order(id); const trades = []; let selfTrade = false;
+      const best = this.bestMaker(dir), taker = this.order(id); const trades = []; let selfTrade = false;
       while (taker.remaining > 0) {
         const maker = best.get(marketId, yesPrice);
         if (!maker) break;
@@ -95,6 +115,42 @@ export class Engine {
         trades.push(this.fill(maker, taker));
       }
       if (taker.remaining > 0 && (ioc || selfTrade)) this.release(id);
+      return { order: this.order(id), trades, selfTrade };
+    });
+  }
+  // 市价单：买入按预算（分），卖出按份数，从最优价逐档成交，没成交的立即撤销。
+  // price 是能接受的最差价格，防止提交时盘口突变。
+  placeMarket({ userId, marketId, action, outcome, price, qty, budget, clientId = null }) {
+    this.checkOrder({ action, outcome, price });
+    const buy = action === 'buy';
+    if (buy && (!Number.isInteger(budget) || budget < 1 || budget > 100_000_000)) fail('请输入要花费的积分');
+    if (!buy && (!Number.isInteger(qty) || qty < 1 || qty > 100_000)) fail('数量需为 1 到 100,000 的整数');
+    return this.tx(() => {
+      if (clientId) {
+        const dup = this.q('SELECT * FROM orders WHERE user_id=? AND client_id=?').get(userId, clientId);
+        if (dup) return { order: dup, trades: [], selfTrade: false };
+      }
+      this.checkTrader(userId, marketId);
+      if (buy && budget > this.balance(avail(userId))) fail('积分不足');
+      if (!buy) this.move(userId, marketId, outcome, 0, qty);
+      const dir = buy === (outcome === 'yes') ? 'bid' : 'ask', yesPrice = outcome === 'yes' ? price : 100 - price;
+      const id = Number(this.q(`INSERT INTO orders (client_id,user_id,market_id,action,outcome,price,dir,yes_price,qty,remaining,at,type)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,'market')`).run(clientId, userId, marketId, action, outcome, price, dir, yesPrice, buy ? 1 : qty, buy ? 1 : qty, this.now()).lastInsertRowid);
+      const best = this.bestMaker(dir), taker = this.order(id), trades = []; let filled = 0, cost = 0, selfTrade = false;
+      while (buy || taker.remaining > 0) {
+        const maker = best.get(marketId, yesPrice); if (!maker) break;
+        const v = outcome === 'yes' ? maker.yes_price : 100 - maker.yes_price;
+        if (buy) { taker.remaining = Math.min(Math.floor((budget - cost) / v), 100_000 - filled); if (!taker.remaining) break; }
+        if (maker.user_id === userId) { selfTrade = true; break; }
+        const n = Math.min(maker.remaining, taker.remaining);
+        // 每次成交前按实际成交价冻结，花费不会超过预算。
+        if (buy) { taker.price = v; this.post('reserve', id, [[avail(userId), -v * n], [held(userId), v * n]]); }
+        trades.push(this.fill(maker, taker)); filled += n; cost += v * n;
+      }
+      if (!filled) fail(selfTrade ? '会与自己的挂单成交，请先撤单' : '这个价格范围内没有可以成交的挂单');
+      const left = buy ? 0 : qty - filled;
+      if (left) this.move(userId, marketId, outcome, 0, -left);
+      this.q('UPDATE orders SET qty=?, remaining=?, status=?, cost=? WHERE id=?').run(buy ? filled : qty, left, left ? 'cancelled' : 'filled', cost, id);
       return { order: this.order(id), trades, selfTrade };
     });
   }
@@ -142,8 +198,27 @@ export class Engine {
       this.q(`UPDATE markets SET status='closed', snap_market=?, snap_ai=? WHERE id=?`).run(mid, aiProb, marketId);
     });
   }
-  propose(adminId, marketId, result, evidence, aiProb = null) {
+  exclusiveGroup(marketId) {
+    const g = this.market(marketId).group_id; return !!g && !!this.group(g).exclusive;
+  }
+  // 整组录入：winner 是成立的选项 id，'none' 表示都不成立，'void' 表示全部作废。
+  proposeGroup(adminId, groupId, winner, evidence, aiProb = () => null) {
     this.tx(() => {
+      if (!this.group(groupId).exclusive) fail('这个事件的选项需要分别录入');
+      const options = this.options(groupId);
+      if (!['none', 'void'].includes(winner) && !options.some((o) => o.id === winner)) fail('请选择结果');
+      for (const o of options) this.propose(adminId, o.id, winner === 'void' ? 'void' : o.id === winner ? 'yes' : 'no', evidence, aiProb(o.id), true);
+    });
+  }
+  finalizeGroup(adminId, groupId) {
+    this.tx(() => {
+      if (!this.group(groupId).exclusive) fail('这个事件的选项需要分别结算');
+      for (const o of this.options(groupId)) this.finalize(adminId, o.id, true);
+    });
+  }
+  propose(adminId, marketId, result, evidence, aiProb = null, whole = false) {
+    this.tx(() => {
+      if (!whole && this.exclusiveGroup(marketId)) fail('这个事件只有一个选项成立，请整组录入结果');
       if (this.user(adminId).role !== 'admin') fail('只有管理员可以录入结果');
       if (!['yes', 'no', 'void'].includes(result)) fail('请选择结果');
       if (!evidence?.trim()) fail('请填写判定依据');
@@ -165,8 +240,9 @@ export class Engine {
       this.q('INSERT INTO appeals (market_id,user_id,reason,at) VALUES (?,?,?,?)').run(marketId, userId, reason.trim(), this.now());
     });
   }
-  finalize(adminId, marketId) {
+  finalize(adminId, marketId, whole = false) {
     this.tx(() => {
+      if (!whole && this.exclusiveGroup(marketId)) fail('请整组结算');
       if (this.user(adminId).role !== 'admin') fail('只有管理员可以结算');
       const m = this.market(marketId);
       if (m.status !== 'proposed') fail('请先录入结果');
@@ -194,6 +270,35 @@ export class Engine {
     const { bids: [b], asks: [a] } = this.book(marketId, 1);
     if (a && b) return (a.price + b.price) / 2;
     return this.q('SELECT yes_price p FROM trades WHERE market_id=? ORDER BY id DESC LIMIT 1').get(marketId)?.p ?? null;
+  }
+  // 走势图数据：记录盘口中间价，价格没变就不重复记。
+  samplePrices() {
+    this.tx(() => {
+      for (const m of this.q(`SELECT id FROM markets WHERE status='open'`).all()) {
+        const p = this.mid(m.id), last = this.q('SELECT price FROM prices WHERE market_id=? ORDER BY at DESC LIMIT 1').get(m.id)?.price;
+        if (p != null && p !== last) this.q('INSERT OR REPLACE INTO prices VALUES (?,?,?)').run(m.id, this.now(), p);
+      }
+    });
+  }
+  // 从 since 开始的走势，开头补上当时的价格；还在交易的事件补一个当前点。
+  history(marketId, since = 0) {
+    const m = this.market(marketId), before = this.q('SELECT price FROM prices WHERE market_id=? AND at<? ORDER BY at DESC LIMIT 1').get(marketId, since);
+    const rows = this.q('SELECT at,price FROM prices WHERE market_id=? AND at>=? ORDER BY at').all(marketId, since).map((r) => [r.at, r.price]);
+    if (before) rows.unshift([since, before.price]);
+    const mid = m.status === 'open' ? this.mid(marketId) : null;
+    if (mid != null) rows.push([this.now(), mid]);
+    return rows;
+  }
+  // 收益 = 可用 + 冻结 + 持仓按现价估值 − 免费发放的积分。
+  profits() {
+    const map = new Map(), mids = new Map(), row = (id) => map.get(id) ?? map.set(id, { profit: 0, value: 0 }).get(id);
+    for (const r of this.q(`SELECT id,balance FROM accounts WHERE id LIKE 'user:%'`).all()) row(r.id.slice(5, r.id.lastIndexOf(':'))).profit += r.balance;
+    for (const r of this.q(`SELECT account,SUM(delta) s FROM ledger WHERE kind='grant' AND account LIKE 'user:%' GROUP BY account`).all()) row(r.account.slice(5, r.account.lastIndexOf(':'))).profit -= r.s;
+    for (const p of this.q(`SELECT p.user_id,p.market_id,p.outcome,p.qty,m.status,m.snap_market FROM positions p JOIN markets m ON m.id=p.market_id WHERE p.qty>0 AND m.status<>'settled'`).all()) {
+      if (!mids.has(p.market_id)) mids.set(p.market_id, (p.status === 'open' ? null : p.snap_market) ?? this.mid(p.market_id) ?? 50);
+      const yes = mids.get(p.market_id), v = (p.outcome === 'yes' ? yes : 100 - yes) * p.qty, r = row(p.user_id); r.profit += v; r.value += v;
+    }
+    return map;
   }
   // 全量核对：返回问题列表，空数组表示账目一致。
   audit() {

@@ -40,7 +40,7 @@ export function similarity(a, b) {
   return (2 * n) / (x.size + y.size);
 }
 export function findCandidates(engine) {
-  const markets = engine.q(`SELECT id,title FROM markets WHERE status='open'`).all();
+  const markets = engine.q(`SELECT id,title FROM markets WHERE status='open' AND group_id IS NULL`).all();
   for (const s of sources.filter((x) => x.mock)) for (const l of s.listings()) for (const m of markets) {
     const score = similarity(m.title, l.title);
     if (score >= 0.45) engine.q('INSERT OR IGNORE INTO matches (market_id,source,listing_id,score) VALUES (?,?,?,?)').run(m.id, s.id, l.id, score);
