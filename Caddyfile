@@ -1,0 +1,4 @@
+{$PUBLIC_ORIGIN} {
+	encode zstd gzip
+	reverse_proxy app:4310
+}

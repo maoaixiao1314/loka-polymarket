@@ -6,10 +6,18 @@ export function openDb(path) {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
       role TEXT NOT NULL CHECK (role IN ('user','admin','bot')));
-    CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id));
+    CREATE TABLE IF NOT EXISTS credentials (
+      user_id TEXT PRIMARY KEY REFERENCES users(id), login TEXT NOT NULL UNIQUE, hash TEXT NOT NULL,
+      must_change INTEGER NOT NULL DEFAULT 0, disabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+    CREATE TABLE IF NOT EXISTS admin_log (
+      id INTEGER PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), action TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS markets (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL, rules TEXT NOT NULL,
       closes_at INTEGER NOT NULL, anchor INTEGER,

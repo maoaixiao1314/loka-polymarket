@@ -1,0 +1,42 @@
+services:
+  app:
+    build: .
+    init: true
+    restart: unless-stopped
+    environment:
+      PORT: "4310"
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?请先在 .env 里填写 PUBLIC_ORIGIN}
+      TRUST_PROXY: "1"
+      CLOUDFLARE: ${CLOUDFLARE:-0}
+      LINK_BLOCKED_EXTRA: ${LINK_BLOCKED_EXTRA:-}
+      INVITE_CODE: ${INVITE_CODE:-}
+      REGISTRATION_CLOSED: ${REGISTRATION_CLOSED:-0}
+      APPEAL_SECONDS: ${APPEAL_SECONDS:-86400}
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      LOKA_URL: ${LOKA_URL:-}
+      LOKA_SECRET: ${LOKA_SECRET:-}
+    volumes: ["data:/data"]
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+  # 负责 HTTPS 证书和转发。app 不直接对外开放端口。
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: { app: { condition: service_healthy } }
+    environment:
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?请先在 .env 里填写 PUBLIC_ORIGIN}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+volumes:
+  data:
+  caddy_data:
+  caddy_config:

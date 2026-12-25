@@ -1,0 +1,34 @@
+name: 检查
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm test
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env: { PUBLIC_ORIGIN: "http://localhost" }
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build --wait --wait-timeout 120
+      - name: 网页、注册、管理员和备份可用，重启后数据还在
+        run: |
+          set -euo pipefail
+          curl -fsS http://localhost/ | grep -q '<main'
+          reg() { curl -sS -o /dev/null -w '%{http_code}' http://localhost/api/register -H 'Content-Type: application/json' -d "{\"name\":\"ci-user\",\"password\":\"$PW\"}"; }
+          PW=$(openssl rand -hex 12)
+          test "$(reg)" = 200
+          echo "$PW" | docker compose exec -T app node src/cli.js admin ci-root
+          docker compose exec -T app node src/cli.js backup
+          docker compose down
+          docker compose up -d --wait --wait-timeout 120
+          test "$(reg)" = 400
+          test "$(docker compose exec -T app id -u)" = 1000
+      - if: failure()
+        run: docker compose logs

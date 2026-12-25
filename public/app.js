@@ -8,11 +8,12 @@ const time = (t) => new Date(t).toLocaleString('zh-CN', { year: 'numeric', month
 const OUT = { yes: '是', no: '否', void: '作废' };
 const ACT = { buy: '买入', sell: '卖出' };
 const STATUS = { open: '交易中', closed: '已截止，等待结果', proposed: '结果公示中', settled: '已结算' };
+const LINK = { off: '跳转功能暂时关闭。', region: 'Polymarket 不对你所在的地区开放，或无法确认你的地区，所以不提供跳转。' };
 const yn = (o) => `<span class="${o}">「${OUT[o]}」</span>`;
 
 async function api(path, data) {
   const r = await fetch(`/api/${path}`, data ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) } : {});
-  const j = await r.json(); if (!r.ok) throw new Error(j.error); return j;
+  const j = await r.json().catch(() => ({ error: '服务器暂时没有响应' })); if (!r.ok) throw Object.assign(new Error(j.error), { status: r.status }); return j;
 }
 let toastTimer;
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 4500); }
@@ -55,21 +56,47 @@ let state = null;
 function chrome(me) {
   $('#balance').textContent = me ? (me.role === 'admin' ? '裁决账号，不参与交易' : `可用 ${pts(me.available)} 积分`) : '';
   $('#nav-admin').hidden = me?.role !== 'admin';
+  paint($('#who'), me ? `<a href="#/me">${esc(me.name)}</a><button class="btn" type="button" id="logout">退出</button>` : `<a class="btn" href="#/login">登录</a>${state?.signup.open ? '<a class="btn primary" href="#/register">注册</a>' : ''}`);
 }
-async function loadState() {
-  state = await api('state'); chrome(state.me);
-  const s = $('#user');
-  if (document.activeElement !== s) paint(s, `${state.me ? '' : '<option value="">请选择</option>'}${state.users.map((u) => `<option value="${esc(u.id)}"${u.id === state.me?.id ? ' selected' : ''}>${esc(u.name)}</option>`).join('')}<option value="+">新建账号…</option>`);
-  if (state.me) s.value = state.me.id;
-}
-$('#user').addEventListener('change', async (e) => {
-  try {
-    let id = e.target.value;
-    if (id === '+') { const name = await ask({ title: '新建演示账号', note: '创建后获得 1,000 积分。', label: '名字', max: 12, ok: '创建' }); if (!name) { e.target.value = state.me?.id ?? ''; return; } id = (await api('users', { name })).id; }
-    if (id) await api('session', { userId: id });
-    e.target.blur(); await loadState(); open();
-  } catch (x) { toast(x.message); e.target.value = state.me?.id ?? ''; }
+async function loadState() { state = await api('state'); chrome(state.me); }
+$('#who').addEventListener('click', async (e) => {
+  if (e.target.id !== 'logout') return;
+  try { await api('logout', {}); await loadState(); location.hash = '#/'; open(); } catch (x) { toast(x.message); }
 });
+
+// ---- 登录、注册、改密码 ----
+let back = '#/';
+const field = (label, attrs, note = '') => `<label class="field">${label}<input ${attrs} required>${note ? `<span class="small mute">${note}</span>` : ''}</label>`;
+// 提交后把错误写在表单里，成功才跳转。
+function onSubmit(f, fn) {
+  f.onsubmit = async (e) => {
+    e.preventDefault(); const b = $('button', f), err = $('.error', f); b.disabled = true; err.textContent = '';
+    try { await fn(Object.fromEntries(new FormData(f))); } catch (x) { err.textContent = x.message; } finally { b.disabled = false; }
+  };
+}
+function authPage(kind) {
+  const reg = kind === 'register';
+  if (state.me) { location.hash = back; return async () => {}; }
+  if (reg && !state.signup.open) { main.innerHTML = '<h1>注册</h1><p class="empty">目前没有开放注册。</p>'; return async () => {}; }
+  main.innerHTML = `<form class="panel stack auth"><h1>${reg ? '注册' : '登录'}</h1>${field('用户名', `name="name" maxlength="20" autocomplete="username"`, reg ? '2 到 20 个字，会显示在你的申诉里' : '')}
+    ${field('密码', `name="password" type="password" maxlength="128" autocomplete="${reg ? 'new-password' : 'current-password'}"${reg ? ' minlength="10"' : ''}`, reg ? '至少 10 个字符' : '')}
+    ${reg ? field('再输入一次密码', 'name="again" type="password" maxlength="128" autocomplete="new-password"') : ''}${reg && state.signup.invite ? field('邀请码', 'name="invite" maxlength="100" autocomplete="off"') : ''}
+    <p class="error" role="alert"></p><button class="btn primary wide">${reg ? '注册' : '登录'}</button>
+    <p class="small mute">${reg ? '注册后获得 1,000 积分，没有现金价值。已有账号？<a href="#/login">去登录</a>' : `忘记密码请联系管理员重置。${state.signup.open ? '还没有账号？<a href="#/register">去注册</a>' : ''}`}</p></form>`;
+  onSubmit($('form'), async (v) => {
+    if (reg && v.password !== v.again) throw new Error('两次输入的密码不一致');
+    await api(reg ? 'register' : 'login', v); await loadState(); location.hash = back; back = '#/';
+  });
+  $('input', main).focus(); return async () => {};
+}
+const passwordForm = `<form class="panel stack auth" id="pw">${field('当前密码', 'name="current" type="password" maxlength="128" autocomplete="current-password"')}${field('新密码', 'name="next" type="password" minlength="10" maxlength="128" autocomplete="new-password"', '至少 10 个字符')}${field('再输入一次新密码', 'name="again" type="password" maxlength="128" autocomplete="new-password"')}<p class="error" role="alert"></p><button class="btn primary">修改密码</button></form>`;
+function bindPassword(done) {
+  onSubmit($('#pw'), async (v) => { if (v.next !== v.again) throw new Error('两次输入的新密码不一致'); await api('password', v); $('#pw').reset(); await loadState(); toast('密码已修改，其他设备已退出登录'); done?.(); });
+}
+function mustChangePage() {
+  main.innerHTML = `<h1>请设置新密码</h1><p class="mute section">管理员给你的是临时密码，设置新密码后才能继续使用。</p><div class="section">${passwordForm}</div>`;
+  bindPassword(open); return async () => {};
+}
 
 // ---- 事件列表 ----
 function listPage() {
@@ -119,8 +146,8 @@ function marketPage(id) {
     if (!d) return; const v = read(), ok = v.price >= 1 && v.price <= 99 && Number.isInteger(v.qty) && v.qty > 0, total = v.price * v.qty;
     const held = d.positions.find((p) => p.outcome === v.outcome), free = held ? held.qty - held.reserved : 0, open = d.status === 'open';
     paint($('#preview'), (v.action === 'buy' ? [['最多花费', ok ? pts(total) : '—'], ['猜中可得', ok ? pts(v.qty * 100) : '—'], ['可用积分', d.me ? pts(d.me.available) : '—']] : [['至少收回', ok ? pts(total) : '—'], [`可卖「${OUT[v.outcome]}」`, `${free} 份`]]).map(([a, b]) => `<div><dt>${a}</dt><dd>${b}</dd></div>`).join(''));
-    const b = $('#submit'); b.textContent = !open ? '已停止交易' : !d.me ? '先在右上角选择账号' : d.me.role === 'admin' ? '管理员不能交易' : `${ACT[v.action]} ${ok ? v.qty : ''} 份「${OUT[v.outcome]}」`;
-    b.disabled = !open || !d.me || d.me.role === 'admin' || !ok;
+    const b = $('#submit'); b.textContent = !open ? '已停止交易' : !d.me ? '登录后下单' : d.me.role === 'admin' ? '管理员不能交易' : `${ACT[v.action]} ${ok ? v.qty : ''} 份「${OUT[v.outcome]}」`;
+    b.disabled = !open || (!!d.me && (d.me.role === 'admin' || !ok));
   }
   function drawBook() {
     const b = book(), max = Math.max(1, ...b.bids.map((x) => x.qty), ...b.asks.map((x) => x.qty));
@@ -134,14 +161,14 @@ function marketPage(id) {
     paint($('#venues'), q ? `<div class="seg" role="radiogroup" aria-label="选择订单簿"><label><input type="radio" name="venue" value="own"${venue === 'own' ? ' checked' : ''}><span>本站积分</span></label><label><input type="radio" name="venue" value="polymarket"${venue === 'polymarket' ? ' checked' : ''}><span>Polymarket</span></label></div>` : '');
     f.hidden = venue !== 'own'; $('#jump').hidden = venue === 'own';
     if (q) paint($('#jump'), `<h2>去 Polymarket 下单</h2><dl><div><dt>买「是」</dt><dd>${px(q.ask)} 美元</dd></div><div><dt>买「否」</dt><dd>${px(100 - q.bid)} 美元</dd></div></dl>
-      ${q.url ? `<a class="btn primary wide" href="${esc(q.url)}" target="_blank" rel="noopener noreferrer nofollow">打开 Polymarket</a>` : '<p>跳转已在后台关闭。</p>'}<p class="small mute">Polymarket 使用真实资金，交易和账户都在对方平台完成。新加坡、美国、英国、台湾等地不能开新仓，请先确认你所在地允许使用。</p>`);
+      ${q.url ? `<a class="btn primary wide" href="${esc(q.url)}" target="_blank" rel="noopener noreferrer nofollow">打开 Polymarket</a>` : `<p>${LINK[q.link]}</p>`}<p class="small mute">Polymarket 使用真实资金，交易和账户都在对方平台完成。新加坡、美国、英国、台湾等地不能开新仓，请先确认你所在地允许使用。</p>`);
   }
   async function loadExt() { const q = pm(); if (venue !== 'polymarket' || !q) return; ext = (await api(`live/book?id=${encodeURIComponent(q.listingId)}`)).book; }
   $('#venues').addEventListener('change', async (e) => { venue = e.target.value; ext = null; drawVenue(); drawBook(); try { await loadExt(); drawBook(); } catch (x) { toast(x.message); } });
   f.addEventListener('input', (e) => { clientId = crypto.randomUUID(); if (e.target.name === 'price') touched = true; if (['action', 'outcome'].includes(e.target.name)) { touched = false; side = read().outcome; drawBook(); suggest(); } preview(); });
   $('#book').addEventListener('click', (e) => { const b = e.target.closest('[data-price]'); if (b) { f.price.value = pts(+b.dataset.price); touched = true; clientId = crypto.randomUUID(); preview(); } });
   f.addEventListener('submit', async (e) => {
-    e.preventDefault(); const b = $('#submit'); if (b.disabled) return; b.disabled = true;
+    e.preventDefault(); const b = $('#submit'); if (b.disabled) return; if (!d.me) { back = location.hash; location.hash = '#/login'; return; } b.disabled = true;
     try {
       const r = await api('orders', { ...read(), marketId: id, clientId }); clientId = crypto.randomUUID(); touched = false;
       const parts = []; if (r.filled) parts.push(`成交 ${r.filled} 份`); if (r.resting) parts.push(`挂单 ${r.resting} 份`); if (r.cancelled) parts.push(r.selfTrade ? `会与自己的挂单成交，已撤销 ${r.cancelled} 份` : `撤销 ${r.cancelled} 份`);
@@ -175,9 +202,9 @@ function marketPage(id) {
 // ---- 我的 ----
 const LEDGER = { grant: '免费发放', trade: '成交', settle: '结算兑付' };
 function mePage() {
-  main.innerHTML = '<h1>我的</h1><div id="body"></div>';
+  if (!state.me) { back = '#/me'; return authPage('login'); }
+  main.innerHTML = `<h1>我的</h1><div id="body"></div><section class="section"><h2>修改密码</h2>${passwordForm}</section>`; bindPassword();
   return async () => {
-    if (!state?.me) return paint($('#body'), '<p class="empty">先在右上角选择一个演示账号。</p>');
     const d = await api('portfolio'); chrome(d.me); if (!$('#body')) return;
     const link = (x) => `<a href="#/m/${esc(x.market_id)}">${esc(x.title)}</a>`;
     paint($('#body'), `<p class="section">可用 <b>${pts(d.me.available)}</b> 积分，挂单冻结 <b>${pts(d.me.reserved)}</b> 积分</p>
@@ -189,12 +216,20 @@ function mePage() {
 
 // ---- 后台 ----
 function adminPage() {
+  if (!state.me) { back = '#/admin'; return authPage('login'); }
+  if (state.me.role !== 'admin') { main.innerHTML = '<h1>后台</h1><p class="empty">只有管理员能打开这个页面。</p>'; return async () => {}; }
   main.innerHTML = `<h1>后台</h1><section class="section" id="audit"></section><section class="section" id="ai"></section><section class="section" id="res"></section><section class="section" id="match"></section><section class="section" id="src"></section>
-    <section class="section"><h2>新建本站事件</h2><form class="panel stack" id="new"><label class="field">标题<input name="title" maxlength="80" required placeholder="写成能回答「是」或「否」的问题"></label><label class="field">结算规则<textarea name="rules" rows="3" maxlength="1000" required placeholder="以什么来源为准，什么情况判「是」，什么情况作废"></textarea></label><label class="field">截止时间<input name="closesAt" type="datetime-local" required></label><button class="btn primary">创建事件</button></form></section>`;
+    <section class="section"><div class="bar"><h2>用户</h2><label class="search">搜索 <input id="uq" type="search" maxlength="40" autocomplete="off"></label></div><div id="users"></div></section>
+    <section class="section"><h2>新建本站事件</h2><form class="panel stack" id="new"><label class="field">标题<input name="title" maxlength="80" required placeholder="写成能回答「是」或「否」的问题"></label><label class="field">结算规则<textarea name="rules" rows="3" maxlength="1000" required placeholder="以什么来源为准，什么情况判「是」，什么情况作废"></textarea></label><label class="field">截止时间<input name="closesAt" type="datetime-local" required></label><button class="btn primary">创建事件</button></form></section><section class="section" id="log"></section>`;
+  const drawUsers = async () => {
+    const k = $('#uq').value, d = await api(`admin/users?q=${encodeURIComponent(k)}`); if ($('#uq')?.value !== k) return;
+    paint($('#users'), `<p class="small mute">共 ${d.total} 个账号${d.users.length === 50 ? '，只显示最近注册的 50 个，可搜索用户名' : ''}。管理员账号只能在服务器上创建和重置。</p><div class="scroll"><table><thead><tr><th>用户名</th><th>注册时间</th><th class="num">积分</th><th>状态</th><th></th></tr></thead><tbody>${d.users.map((u) => `<tr><td>${esc(u.name)}</td><td class="mute">${time(u.createdAt)}</td><td class="num">${u.role === 'admin' ? '—' : pts(u.balance)}</td><td>${u.role === 'admin' ? '管理员' : u.disabled ? '<span class="tag on">已停用</span>' : u.mustChange ? '待改密码' : '正常'}</td><td class="num">${u.role === 'admin' ? '' : `<button class="btn" data-reset="${esc(u.id)}" data-name="${esc(u.name)}">重置密码</button> <button class="btn" data-disable="${esc(u.id)}" data-name="${esc(u.name)}" data-to="${u.disabled ? 0 : 1}">${u.disabled ? '恢复' : '停用'}</button>`}</td></tr>`).join('') || '<tr><td class="mute">没有找到</td></tr>'}</tbody></table></div>`);
+  };
+  let typing; $('#uq').addEventListener('input', () => { clearTimeout(typing); typing = setTimeout(() => drawUsers().catch((x) => toast(x.message)), 250); });
   const refresh = async () => {
-    if (state?.me?.role !== 'admin') { main.innerHTML = '<h1>后台</h1><p class="empty">请在右上角切换到管理员账号。</p>'; return; }
-    const d = await api('admin'); if (!$('#audit')) return;
-    paint($('#audit'), `<h2>账本核对</h2>${d.audit.length ? `<div class="panel status">发现问题：${esc(d.audit.join('；'))}</div>` : '<p>全部一致：积分总量、托管、冻结和持仓都对得上。</p>'}`);
+    const [d] = await Promise.all([api('admin'), drawUsers()]); if (!$('#audit')) return; chrome(d.me);
+    paint($('#audit'), `<h2>账本核对</h2>${d.audit.length ? `<div class="panel status">发现问题：${esc(d.audit.join('；'))}</div>` : '<p>全部一致：积分总量、托管、冻结和持仓都对得上。</p>'}<p class="small mute">${d.backupError ? `最近一次备份失败：${esc(d.backupError)}` : d.backups.length ? `最近备份：${esc(d.backups[0])}（文件名为 UTC 时间）` : '还没有备份'}</p>`);
+    paint($('#log'), `<h2>管理员操作记录</h2>${d.log.length ? `<div class="scroll"><table><tbody>${d.log.map((l) => `<tr><td class="mute">${time(l.at)}</td><td>${esc(l.name)}</td><td>${esc(l.action)}</td><td>${esc(l.detail)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="empty">还没有记录。</p>'}`);
     paint($('#ai'), `<h2>LokaWorld 推演</h2>${d.lokaReady ? '<p class="small mute">每次推演会调用多次大模型，产生费用。只发送题目和规则，不发送任何平台的行情。</p>' : '<div class="panel status">还没接通：启动前需要设置 LOKA_URL 和 LOKA_SECRET，步骤见 README。</div>'}
       <div class="scroll"><table><tbody>${d.markets.filter((m) => m.status === 'open').map((m) => `<tr><td>${esc(m.title)}</td><td class="mute">${m.run?.status === 'running' ? '推演中' : m.run?.status === 'failed' ? `失败：${esc(m.run.error)}` : m.probability == null ? '未推演' : `概率 ${pct(m.probability)}`}</td><td class="num"><button class="btn" data-ai="${esc(m.id)}"${!d.lokaReady || m.run?.status === 'running' ? ' disabled' : ''}>${m.probability == null ? '开始推演' : '重新推演'}</button></td></tr>`).join('')}</tbody></table></div>`);
     paint($('#res'), `<h2>录入结果和结算</h2><div class="panel">${d.markets.map((m) => { const ready = m.status === 'proposed' && d.now >= m.appealUntil && !m.appeals.length; return `<div class="item"><h3>${esc(m.title)}</h3><p class="small mute">${STATUS[m.status]}${m.result ? `：${OUT[m.result]}，依据：${esc(m.evidence)}` : ''}${m.status === 'proposed' ? `。申诉截止 ${new Date(m.appealUntil).toLocaleTimeString('zh-CN')}` : ''}</p>${m.appeals.map((a) => `<p>${esc(a.name)} 的申诉：${esc(a.reason)}</p>`).join('')}${m.status === 'settled' ? '' : `<div class="actions"><button class="btn" data-propose="${esc(m.id)}">${m.status === 'proposed' ? '重新录入结果' : '录入结果'}</button>${m.status === 'proposed' ? `<button class="btn primary" data-finalize="${esc(m.id)}"${ready ? '' : ' disabled'}>确认结算</button>` : ''}</div>`}</div>`; }).join('')}</div>`);
@@ -212,6 +247,15 @@ function adminPage() {
         item.append(form); form.result.focus(); return;
       }
       if (t.finalize) { if (!(await ask({ title: '确认结算', note: '结算后不能更改，积分会立即兑付。', ok: '确认结算' }))) return; await api('admin/finalize', { marketId: t.finalize }); toast('已结算，积分已兑付'); }
+      else if (t.reset) {
+        if (!(await ask({ title: `重置「${t.name}」的密码`, note: '对方会立即退出登录。临时密码只显示一次，请通过可靠的方式转交。', ok: '重置' }))) return;
+        const { password } = await api('admin/reset-password', { userId: t.reset });
+        const g = document.createElement('dialog'); g.innerHTML = `<form method="dialog" class="stack"><h2>临时密码</h2><p class="mute">「${esc(t.name)}」登录后必须改掉它。关闭后不会再显示。</p><p><code>${esc(password)}</code></p><button class="btn primary">我已记下</button></form>`;
+        g.onclose = () => g.remove(); document.body.append(g); g.showModal();
+      } else if (t.disable) {
+        if (t.to === '1' && !(await ask({ title: `停用「${t.name}」`, note: '对方会立即退出登录，未成交的挂单会撤销。积分和持仓保留，可以随时恢复。', ok: '停用' }))) return;
+        await api('admin/disable', { userId: t.disable, disabled: t.to === '1' }); toast(t.to === '1' ? '已停用' : '已恢复');
+      }
       else if (t.ai) { await api('admin/forecast', { marketId: t.ai }); toast('已开始推演'); }
       else if (t.match) await api('admin/match', { marketId: t.m, listingId: t.l, status: t.match });
       else if (t.source) await api('admin/source', { id: t.source, enabled: t.on === '1' });
@@ -244,7 +288,7 @@ function livePage(slug) {
   return async () => {
     d = await api(`live/event?slug=${encodeURIComponent(slug)}`); chrome(d.me); if (!$('#opts')) return; const admin = d.me?.role === 'admin';
     paint($('#head'), `<a class="small mute" href="#/">返回事件列表</a><h1>${esc(d.title)}</h1><p class="mute small">Polymarket · 24 小时成交 ${usd(d.volume24h)}${d.closesAt ? ` · ${time(d.closesAt)} 截止` : ''} · 更新于 ${new Date(d.updatedAt).toLocaleTimeString('zh-CN')}</p>
-      ${d.url ? `<div class="actions"><a class="btn primary" href="${esc(d.url)}" target="_blank" rel="noopener noreferrer nofollow">去 Polymarket 下单</a><span class="small mute">对方平台使用真实资金，部分地区不可用，请先确认你所在地允许使用。</span></div>` : ''}`);
+      ${d.url ? `<div class="actions"><a class="btn primary" href="${esc(d.url)}" target="_blank" rel="noopener noreferrer nofollow">去 Polymarket 下单</a><span class="small mute">对方平台使用真实资金，部分地区不可用，请先确认你所在地允许使用。</span></div>` : `<p class="small mute">${LINK[d.link]}</p>`}`);
     paint($('#opts'), `<div class="scroll"><table class="cmp"><thead><tr><th>选项</th><th>0–100%</th><th class="num">概率</th><th class="num">买价 / 卖价</th><th></th></tr></thead><tbody>${d.markets.slice(0, 40).map((m) => `<tr><td>${esc(m.label)}${m.outcomes[0] === 'Yes' ? '' : `<br><span class="small mute">概率指 ${esc(m.outcomes[0])}</span>`}</td><td>${ruler([{ kind: 'polymarket', name: m.label, p: (m.bid + m.ask) / 2 }], false)}</td><td class="num">${pct((m.bid + m.ask) / 2)}</td><td class="num">${px(m.bid)} / ${px(m.ask)}</td><td class="num">${m.ownId ? `<a class="btn" href="#/m/${esc(m.ownId)}">本站盘口</a>` : admin && m.canOpen ? `<button class="btn" data-open="${esc(m.id)}">在本站开盘</button>` : ''}</td></tr>`).join('')}</tbody></table></div>${d.markets.length > 40 ? `<p class="small mute">只显示概率最高的 40 个选项，共 ${d.markets.length} 个。</p>` : ''}`);
     paint($('#prules'), `<h2>Polymarket 的结算规则</h2><p class="pre">${esc(d.markets[0].rules)}</p>`);
   };
@@ -255,10 +299,10 @@ async function open() {
   const mine = ++seq; main.onclick = null;
   const [, page = '', id] = location.hash.split('/');
   document.querySelectorAll('[data-nav]').forEach((a) => (a.dataset.nav === (page === 'm' || page === 'p' ? '' : page) ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
-  tick = page === 'm' ? marketPage(decodeURIComponent(id ?? '')) : page === 'p' ? livePage(decodeURIComponent(id ?? '')) : page === 'me' ? mePage() : page === 'admin' ? adminPage() : listPage();
+  tick = state.me?.mustChange ? mustChangePage() : page === 'login' || page === 'register' ? authPage(page) : page === 'm' ? marketPage(decodeURIComponent(id ?? '')) : page === 'p' ? livePage(decodeURIComponent(id ?? '')) : page === 'me' ? mePage() : page === 'admin' ? adminPage() : listPage();
   try { await tick(); } catch (x) { if (mine === seq) { tick = null; main.innerHTML = `<h1>打不开这个页面</h1><p class="empty">${esc(x.message)}</p><a href="#/">返回事件列表</a>`; } }
 }
 addEventListener('hashchange', () => { scrollTo(0, 0); open(); main.focus({ preventScroll: true }); });
 let busy = false;
-setInterval(async () => { if (document.hidden || busy || !tick) return; busy = true; try { await tick(); } catch { toast('连接中断，正在重试'); } finally { busy = false; } }, 2500);
+setInterval(async () => { if (document.hidden || busy || !tick) return; busy = true; try { await tick(); } catch (x) { if (x.status === 401 || (x.status === 403 && state.me)) { await loadState().catch(() => {}); open(); } else toast(x.status ? x.message : '连接中断，正在重试'); } finally { busy = false; } }, 2500);
 await loadState(); open();

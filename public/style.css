@@ -61,3 +61,5 @@ dialog{border:1px solid var(--line);border-radius:12px;background:var(--panel);c
 .pre{white-space:pre-line;overflow-wrap:anywhere;max-width:75ch}#rules p,#rules li{white-space:pre-line;overflow-wrap:anywhere}details{margin:10px 0}summary{cursor:pointer}.roles div{display:block;padding:6px 0}.roles dd{margin:0}
 dialog.big{width:min(640px,calc(100vw - 32px))}
 @media(max-width:860px){.row.live{grid-template-columns:minmax(0,1fr)}}
+#who{display:flex;gap:10px;align-items:center}.auth{max-width:400px}.auth h1{font-size:22px}main>.auth{margin:24px auto}.error{color:var(--no);font-size:14px}.error:empty{display:none}
+code{font:16px/1.6 ui-monospace,Menlo,monospace;background:var(--bg);padding:6px 10px;border-radius:6px;user-select:all;overflow-wrap:anywhere}

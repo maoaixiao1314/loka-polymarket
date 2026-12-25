@@ -3,10 +3,7 @@ import { findCandidates, sources } from './sources.js';
 
 export function seed(engine) {
   engine.tx(() => {
-    if (engine.q('SELECT 1 FROM users LIMIT 1').get()) return;
-    engine.addUser('ming', '小明');
-    engine.addUser('hong', '小红');
-    engine.addUser('admin', '管理员', 'admin', 0);
+    if (engine.q(`SELECT 1 FROM users WHERE id='bot'`).get()) return;
     engine.addUser('bot', '演示做市账号', 'bot', 100_000_000);
     for (const s of sources) engine.q('INSERT INTO source_switches VALUES (?,?)').run(s.id, s.locked ? 0 : 1);
     for (const e of EVENTS) engine.addMarket(e);
