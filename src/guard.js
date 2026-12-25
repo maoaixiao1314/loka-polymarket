@@ -9,7 +9,8 @@ export class Limiter {
     if (!h || h.until <= now) { this.hits.set(key, { n: 1, until: now + ms }); return true; }
     return ++h.n <= max;
   }
-  full(key, max) { const h = this.hits.get(key); return !!h && h.until > this.now() && h.n >= max; }
+  // 退回一次，用于先占名额、后来没办成的操作。
+  giveBack(key) { const h = this.hits.get(key); if (h && h.n > 0) h.n--; }
   clear(key) { this.hits.delete(key); }
   sweep() { const now = this.now(); for (const [k, h] of this.hits) if (h.until <= now) this.hits.delete(k); }
 }

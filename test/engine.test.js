@@ -91,6 +91,21 @@ test('结算：申诉期、申诉复核、兑付、撤销挂单', () => {
   assert.equal(bal('a'), 100_400); assert.equal(bal('b'), 99_600);
   rule(() => e.finalize('admin', 'm'), /先录入/); rule(() => e.propose('admin', 'm', 'no', 'x'), /已经结算/); ok();
 });
+test('申诉：同一人对同一结果只能一次，改了结果可以再申诉', () => {
+  const { e, put, ok, at } = setup(); put('a', 'buy', 'yes', 60, 10); put('b', 'buy', 'no', 40, 10);
+  e.propose('admin', 'm', 'no', '1'); e.appeal('a', 'm', 'x'); rule(() => e.appeal('a', 'm', 'x'), /正在处理/);
+  e.propose('admin', 'm', 'no', '2'); assert.equal(e.appealState('a', 'm'), 'used'); rule(() => e.appeal('a', 'm', 'x'), /申诉过一次/);
+  e.appeal('b', 'm', '别人不受影响'); e.propose('admin', 'm', 'yes', '3'); e.appeal('a', 'm', '结果改了');
+  e.propose('admin', 'm', 'no', '4'); rule(() => e.appeal('a', 'm', 'x'), /申诉过一次/); at(1200); e.finalize('admin', 'm'); ok();
+});
+test('申诉：多选项事件整组算一个结果，不能换选项重复申诉', () => {
+  const { e, on, ok, at } = grouped(); for (const x of ['p', 'q']) { on('a', x, 'yes', 60, 10); on('b', x, 'no', 40, 10); }
+  e.proposeGroup('admin', 'g', 'p', '1'); e.appeal('a', 'q', 'x'); rule(() => e.appeal('a', 'p', 'x'), /正在处理/);
+  e.proposeGroup('admin', 'g', 'p', '2'); rule(() => e.appeal('a', 'p', 'x'), /申诉过一次/);
+  e.proposeGroup('admin', 'g', 'r', '3'); e.appeal('a', 'p', 'x'); e.proposeGroup('admin', 'g', 'none', '4'); e.appeal('a', 'p', 'x');
+  e.proposeGroup('admin', 'g', 'none', '5'); at(1200); e.finalizeGroup('admin', 'g'); ok();
+  const s = grouped(false); for (const x of ['p', 'q']) { s.on('a', x, 'yes', 60, 10); s.on('b', x, 'no', 40, 10); s.e.propose('admin', x, 'no', '1'); s.e.appeal('a', x, 'x'); }
+});
 test('作废每份退 0.50；过截止时间不能下单', () => {
   const { e, put, bal, ok, at } = setup();
   put('a', 'buy', 'yes', 60, 10); put('b', 'buy', 'no', 40, 10); at(10_000);
@@ -180,6 +195,10 @@ test('走势只在价格变化时记录，并补上区间开头和当前点', ()
 test('收益合计：估值与结算后都正确', () => {
   const { e, put, at } = setup();
   put('a', 'buy', 'yes', 60, 10); put('b', 'buy', 'no', 40, 10); let p = e.profits(); assert.equal(p.get('a').profit, 0); assert.equal(p.get('b').profit, 0);
-  put('c', 'buy', 'yes', 70, 1); put('c', 'buy', 'no', 20, 1); p = e.profits(); assert.equal(p.get('a').profit, 150); assert.equal(p.get('b').profit, -150); assert.equal(p.get('c').profit, 0);
+  put('c', 'buy', 'yes', 70, 1); put('c', 'buy', 'no', 20, 1); p = e.profits(); for (const u of ['a', 'b', 'c']) assert.deepEqual([...e.profits(u)], [[u, p.get(u)]]); assert.equal(p.get('a').profit, 150); assert.equal(p.get('b').profit, -150); assert.equal(p.get('c').profit, 0);
   e.propose('admin', 'm', 'yes', 'x'); at(1200); e.finalize('admin', 'm'); p = e.profits(); assert.equal(p.get('a').profit, 400); assert.equal(p.get('b').profit, -400);
+});
+test('记账和收益查询不扫描整张流水表', () => {
+  const { e } = setup(), plan = (sql, ...x) => e.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...x).map((r) => r.detail).join();
+  assert.match(plan('SELECT MAX(tx) t FROM ledger'), /ledger_tx/); assert.match(plan(`SELECT account,SUM(delta) s FROM ledger WHERE kind='grant' AND account LIKE 'user:%' GROUP BY account`), /ledger_grant/);
 });

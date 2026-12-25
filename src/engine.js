@@ -230,14 +230,26 @@ export class Engine {
       this.q('INSERT INTO resolutions (market_id,result,evidence,by_user,at) VALUES (?,?,?,?,?)').run(marketId, result, evidence.trim(), adminId, this.now());
     });
   }
+  // 申诉针对的结果。最多一个成立的事件整组算一个结果：成立的选项、都不成立或作废。
+  outcome(m) {
+    if (!this.exclusiveGroup(m.id)) return m.result;
+    return this.q(`SELECT id FROM markets WHERE group_id=? AND result='yes'`).get(m.group_id)?.id ?? (m.result === 'void' ? 'void' : 'none');
+  }
+  // 'open' 是正在处理，'used' 是已经对目前这个结果申诉过，null 是还可以申诉。
+  appealState(userId, marketId) {
+    const m = this.market(marketId), group = this.exclusiveGroup(marketId) ? m.group_id : null;
+    const mine = this.q('SELECT a.status,a.result FROM appeals a JOIN markets m ON m.id=a.market_id WHERE a.user_id=? AND (a.market_id=? OR m.group_id=?)').all(userId, marketId, group);
+    return mine.some((a) => a.status === 'open') ? 'open' : mine.some((a) => a.result === this.outcome(m)) ? 'used' : null;
+  }
   appeal(userId, marketId, reason) {
     this.tx(() => {
       const m = this.market(marketId);
       if (m.status !== 'proposed' || this.now() >= m.appeal_until) fail('现在不在申诉期内');
       if (!reason?.trim()) fail('请填写申诉理由');
       if (!this.q('SELECT 1 FROM positions WHERE user_id=? AND market_id=? AND qty>0').get(userId, marketId)) fail('只有持仓用户可以申诉');
-      if (this.q(`SELECT 1 FROM appeals WHERE user_id=? AND market_id=? AND status='open'`).get(userId, marketId)) fail('你的申诉正在处理');
-      this.q('INSERT INTO appeals (market_id,user_id,reason,at) VALUES (?,?,?,?)').run(marketId, userId, reason.trim(), this.now());
+      const state = this.appealState(userId, marketId);
+      if (state === 'open') fail('你的申诉正在处理'); if (state === 'used') fail('你已经对这个结果申诉过一次，结果改变后才能再申诉');
+      this.q('INSERT INTO appeals (market_id,user_id,reason,at,result) VALUES (?,?,?,?,?)').run(marketId, userId, reason.trim(), this.now(), this.outcome(m));
     });
   }
   finalize(adminId, marketId, whole = false) {
@@ -289,12 +301,13 @@ export class Engine {
     if (mid != null) rows.push([this.now(), mid]);
     return rows;
   }
-  // 收益 = 可用 + 冻结 + 持仓按现价估值 − 免费发放的积分。
-  profits() {
+  // 收益 = 可用 + 冻结 + 持仓按现价估值 − 免费发放的积分。传 userId 时只算这一个人。
+  profits(userId = null) {
+    const own = userId ? [`user:${userId}:available`, `user:${userId}:reserved`] : [], ids = userId ? 'IN (?,?)' : `LIKE 'user:%'`;
     const map = new Map(), mids = new Map(), row = (id) => map.get(id) ?? map.set(id, { profit: 0, value: 0 }).get(id);
-    for (const r of this.q(`SELECT id,balance FROM accounts WHERE id LIKE 'user:%'`).all()) row(r.id.slice(5, r.id.lastIndexOf(':'))).profit += r.balance;
-    for (const r of this.q(`SELECT account,SUM(delta) s FROM ledger WHERE kind='grant' AND account LIKE 'user:%' GROUP BY account`).all()) row(r.account.slice(5, r.account.lastIndexOf(':'))).profit -= r.s;
-    for (const p of this.q(`SELECT p.user_id,p.market_id,p.outcome,p.qty,m.status,m.snap_market FROM positions p JOIN markets m ON m.id=p.market_id WHERE p.qty>0 AND m.status<>'settled'`).all()) {
+    for (const r of this.q(`SELECT id,balance FROM accounts WHERE id ${ids}`).all(...own)) row(r.id.slice(5, r.id.lastIndexOf(':'))).profit += r.balance;
+    for (const r of this.q(`SELECT account,SUM(delta) s FROM ledger WHERE kind='grant' AND account ${ids} GROUP BY account`).all(...own)) row(r.account.slice(5, r.account.lastIndexOf(':'))).profit -= r.s;
+    for (const p of this.q(`SELECT p.user_id,p.market_id,p.outcome,p.qty,m.status,m.snap_market FROM positions p JOIN markets m ON m.id=p.market_id WHERE p.qty>0 AND m.status<>'settled'${userId ? ' AND p.user_id=?' : ''}`).all(...(userId ? [userId] : []))) {
       if (!mids.has(p.market_id)) mids.set(p.market_id, (p.status === 'open' ? null : p.snap_market) ?? this.mid(p.market_id) ?? 50);
       const yes = mids.get(p.market_id), v = (p.outcome === 'yes' ? yes : 100 - yes) * p.qty, r = row(p.user_id); r.profit += v; r.value += v;
     }

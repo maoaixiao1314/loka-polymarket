@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Auth, SESSION_MS } from '../src/auth.js';
 import { listBackups, makeBackup, restoreBackup } from '../src/backup.js';
+import { parseSwitch } from '../src/config.js';
 import { openDb } from '../src/db.js';
 import { Engine } from '../src/engine.js';
 import { Limiter, blockedCountries, clientIp, ipKey, linkRegionOk } from '../src/guard.js';
@@ -18,7 +20,7 @@ test('注册：发放积分，重名（含大小写和全角）、弱密码和�
   assert.equal(e.balance(`user:${id}:available`), 100_000);
   for (const n of ['alice', 'Ａlice']) await assert.rejects(a.register(n, PW), /已被使用/);
   for (const p of ['short', '1234567890', 'aaaaaaaaaaaa', 'xx-bob-12345', undefined, {}]) await assert.rejects(a.register('bob', p), /密码/);
-  for (const n of ['x', 'a b', '<b>hi</b>', '管理员2', 'Admin', null]) await assert.rejects(a.register(n, PW), /用户名/);
+  for (const n of ['x', 'a b', '<b>hi</b>', 'alice\u3164', 'ali\u1160ce', '管理员2', 'Admin', null]) await assert.rejects(a.register(n, PW), /用户名/);
   assert.ok(!JSON.stringify(e.q('SELECT * FROM credentials').all()).includes(PW));
   assert.deepEqual(e.audit(), []);
 });
@@ -52,7 +54,7 @@ test('停用账号：立即退出、撤销挂单、不能登录；网页不能�
 });
 test('限流到期后恢复', () => {
   let t = 0; const l = new Limiter(() => t); assert.deepEqual([1, 2, 3].map(() => l.take('k', 2, 100)), [true, true, false]);
-  assert.ok(l.full('k', 2)); t = 101; assert.ok(!l.full('k', 2)); assert.ok(l.take('k', 2, 100));
+  t = 101; assert.ok(l.take('k', 2, 100)); assert.ok(l.take('k', 2, 100)); l.giveBack('k'); assert.ok(l.take('k', 2, 100)); assert.ok(!l.take('k', 2, 100));
 });
 test('真实 IP：没配代理时忽略伪造的请求头', () => {
   const req = { headers: { 'x-forwarded-for': '1.1.1.1, 2.2.2.2', 'cf-connecting-ip': '3.3.3.3' }, socket: { remoteAddress: '::ffff:9.9.9.9' } };
@@ -73,4 +75,21 @@ test('备份：可恢复，只留最近几份；运行中和损坏的文件拒�
   writeFileSync(join(dir, 'bad.db'), 'x'.repeat(5000)); assert.throws(() => restoreBackup(join(dir, 'bad.db'), path));
   restoreBackup(file, path); assert.ok(existsSync(`${path}.before-restore`)); db = openDb(path); e = new Engine(db);
   assert.equal(e.q(`SELECT 1 FROM users WHERE id='late'`).get(), undefined); assert.deepEqual(e.audit(), []); db.close();
+});
+test('恢复备份：旧登录全部作废；数据库损坏时也能恢复，并留下原文件', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loka-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'app.db'); let db = openDb(path), a = new Auth(new Engine(db)); await a.register('frank', PW); const token = await a.login('frank', PW);
+  const file = await makeBackup(db, path); db.close(); writeFileSync(path, 'x'.repeat(9000)); writeFileSync(`${path}-wal`, 'y');
+  restoreBackup(file, path); assert.equal(readFileSync(`${path}.before-restore`, 'utf8'), 'x'.repeat(9000));
+  db = openDb(path); a = new Auth(new Engine(db)); assert.equal(a.user(token), null); assert.ok(a.user(await a.login('frank', PW))); db.close();
+});
+test('开关：接受常见写法，认不出的拒绝启动', () => {
+  for (const v of ['1', 'TRUE', ' yes ', 'On']) assert.equal(parseSwitch('X', v), true); for (const v of [undefined, '', '0', 'False', 'off']) assert.equal(parseSwitch('X', v), false);
+  assert.throws(() => parseSwitch('X', '是'), /X 只能填/);
+});
+test('手动备份遵守 BACKUP_KEEP', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'loka-')); t.after(() => rmSync(dir, { recursive: true, force: true })); mkdirSync(join(dir, 'backups'));
+  for (let i = 10; i < 30; i++) writeFileSync(join(dir, 'backups', `app-2026-01-${i}-00-00-00.db`), '');
+  const r = spawnSync(process.execPath, ['src/cli.js', 'backup'], { env: { PATH: process.env.PATH, DB_PATH: join(dir, 'a.db'), BACKUP_KEEP: '18' } });
+  assert.equal(r.status, 0); assert.equal(listBackups(join(dir, 'a.db')).length, 18);
 });

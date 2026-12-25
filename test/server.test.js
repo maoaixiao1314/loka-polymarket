@@ -10,17 +10,22 @@ import { join } from 'node:path';
 
 const freePort = () => new Promise((ok) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); });
 
-test('市价单、多选项结算、评论权限和排行榜', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'pm-')), port = await freePort(), pass = randomBytes(12).toString('hex');
-  const env = { PATH: process.env.PATH, PORT: String(port), DB_PATH: join(dir, 'a.db'), APPEAL_SECONDS: '0' };
+const pass = randomBytes(12).toString('hex');
+async function start(t, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'pm-')), port = await freePort();
+  const env = { PATH: process.env.PATH, PORT: String(port), DB_PATH: join(dir, 'a.db'), APPEAL_SECONDS: '0', ...extra };
   assert.equal(spawnSync(process.execPath, ['src/cli.js', 'admin', 'boss'], { env, input: `${pass}\n` }).status, 0);
   const srv = spawn(process.execPath, ['src/server.js'], { env, stdio: 'ignore' });
   t.after(() => new Promise((ok) => { srv.once('exit', () => { rmSync(dir, { recursive: true, force: true }); ok(); }); srv.kill(); }));
   const base = `http://localhost:${port}`;
   for (let i = 0; i < 100 && !(await fetch(`${base}/healthz`).catch(() => null))?.ok; i++) await new Promise((ok) => setTimeout(ok, 50));
-  const client = () => { let cookie = ''; return async (path, data) => {
+  return () => { let cookie = ''; return async (path, data) => {
     const r = await fetch(`${base}/api/${path}`, { headers: { cookie, ...(data ? { 'Content-Type': 'application/json' } : {}) }, ...(data ? { method: 'POST', body: JSON.stringify(data) } : {}) });
     const c = r.headers.get('set-cookie'); if (c) cookie = c.split(';')[0]; return { status: r.status, ...(await r.json()) }; }; };
+}
+
+test('市价单、多选项结算、评论权限和排行榜', async (t) => {
+  const client = await start(t);
   const guest = client(), ann = client(), bob = client(), boss = client();
   for (const [c, n] of [[ann, 'ann'], [bob, 'bob']]) assert.equal((await c('register', { name: n, password: pass })).status, 200);
   assert.equal((await boss('login', { name: 'boss', password: pass })).status, 200);
@@ -53,4 +58,15 @@ test('市价单、多选项结算、评论权限和排行榜', async (t) => {
   assert.deepEqual((await boss('admin')).audit, []); assert.equal((await guest(`group?id=${id}`)).status, 'settled');
   const top = await ann('leaderboard'); assert.deepEqual(top.rows.map((x) => [x.rank, x.name, x.profit, x.mine]), [[1, 'ann', 5900, true], [2, 'bob', -3100, false]]);
   assert.equal((await guest('state')).groups.find((x) => x.id === id).status, 'settled');
+  // 前面已注册 2 个，同一 IP 每小时最多 5 个；重名失败的不占名额。
+  assert.equal((await guest('register', { name: 'ann', password: pass })).status, 400);
+  const codes = await Promise.all(Array.from({ length: 10 }, (_, i) => client()('register', { name: `many${i}`, password: pass }).then((r) => r.status)));
+  assert.deepEqual([200, 429].map((c) => codes.filter((x) => x === c).length), [3, 7]);
+});
+test('邀请码：同一网络可以多人注册，猜错太多次会被挡住', async (t) => {
+  const client = await start(t, { INVITE_CODE: 'right-code' }), c = client();
+  const reg = (name, invite) => client()('register', { name, password: pass, invite }).then((r) => r.status);
+  assert.deepEqual(await Promise.all(Array.from({ length: 12 }, (_, i) => reg(`mate${i}`, 'right-code'))), Array(12).fill(200));
+  assert.equal((await c('login', { name: 'mate1', password: pass })).status, 200);
+  assert.deepEqual(new Set(await Promise.all(Array.from({ length: 20 }, () => reg('guess', 'wrong')))), new Set([403])); assert.equal(await reg('guess', 'right-code'), 429);
 });

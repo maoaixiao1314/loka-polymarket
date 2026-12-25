@@ -4,7 +4,15 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { blockedCountries } from './guard.js';
 
-const env = process.env, on = (v) => v === '1' || v === 'true';
+const env = process.env;
+// 认不出的写法直接报错，免得以为已经关闭注册，其实还开着。
+export function parseSwitch(name, value) {
+  const v = String(value ?? '').trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(v)) return true;
+  if (['', '0', 'false', 'no', 'off'].includes(v)) return false;
+  throw new Error(`${name} 只能填 1 或 0`);
+}
+const on = (k) => parseSwitch(k, env[k]);
 const num = (k, d) => { const v = env[k] ? Number(env[k]) : d; if (!Number.isFinite(v) || v < 0) throw new Error(`${k} 必须是数字`); return v; };
 export const root = fileURLToPath(new URL('..', import.meta.url));
 export const dbPath = env.DB_PATH || `${root}data/app.db`;
@@ -23,7 +31,7 @@ export const config = {
   origins: new Set(origin ? [origin.origin] : [`http://localhost:${port}`, `http://127.0.0.1:${port}`]),
   // 本机试用时不做地区限制。
   regionLimit: !!origin && !['localhost', '127.0.0.1'].includes(origin.hostname),
-  proxy: on(env.TRUST_PROXY), cloudflare: on(env.CLOUDFLARE), blocked: blockedCountries(env.LINK_BLOCKED_EXTRA),
-  inviteCode: env.INVITE_CODE?.trim() || null, registration: !on(env.REGISTRATION_CLOSED),
+  proxy: on('TRUST_PROXY'), cloudflare: on('CLOUDFLARE'), blocked: blockedCountries(env.LINK_BLOCKED_EXTRA),
+  inviteCode: env.INVITE_CODE?.trim() || null, registration: !on('REGISTRATION_CLOSED'),
   appealMs: num('APPEAL_SECONDS', origin ? 86_400 : 60) * 1000, backupKeep: Math.max(1, num('BACKUP_KEEP', 14)),
 };

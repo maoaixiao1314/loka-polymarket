@@ -109,7 +109,7 @@ const routes = {
     return { me: me(u), ...v, options: v.options.sort(byChance), rules: g.rules, evidence: g.exclusive ? engine.options(g.id)[0].evidence : null }; },
   // 走势：market 是单个盘口，group 是多选项事件，slug 是 Polymarket 热门事件。多选项只画概率最高的 4 个。
   'GET /api/history': async (p, _, ctx) => {
-    limit(`history:${ctx.ip}`, 120, MIN); const r = range(p.range);
+    limit(`history:${ctx.who}`, 120, MIN); const r = range(p.range);
     if (p.market) {
       const m = engine.market(p.market), l = listingOf(m.id), series = [{ key: 'own', name: '本站盘口', points: engine.history(m.id, since(r)) }], ext = l ? await external(l, r) : [];
       if (l) series.push({ key: 'polymarket', name: 'Polymarket', points: ext ?? [] });
@@ -147,7 +147,7 @@ const routes = {
       trades: q('SELECT id,yes_price price,qty,kind,at FROM trades WHERE market_id=? ORDER BY id DESC LIMIT 12').all(m.id),
       positions: u ? q('SELECT outcome,qty,reserved FROM positions WHERE market_id=? AND user_id=? AND qty>0 ORDER BY outcome DESC').all(m.id, u.id) : [],
       orders: u ? q(`SELECT id,action,outcome,price,qty,remaining FROM orders WHERE market_id=? AND user_id=? AND status='open' ORDER BY id DESC`).all(m.id, u.id) : [],
-      appealed: !!u && !!q(`SELECT 1 FROM appeals WHERE market_id=? AND user_id=? AND status='open'`).get(m.id, u.id) };
+      appealed: u && m.status === 'proposed' ? engine.appealState(u.id, m.id) : null };
   },
   'GET /api/live': () => (enabled('polymarket') ? { on: true, updatedAt: polymarket.updatedAt, error: polymarket.error,
     events: polymarket.events.map((e) => ({ slug: e.slug, title: e.title, category: e.category, volume24h: e.volume24h, count: e.markets.length, top: e.markets.slice(0, 3).map((m) => ({ label: m.outcomes[0] !== 'Yes' ? `${m.label === e.title ? '' : `${m.label}：`}${m.outcomes[0]}` : m.label === m.title ? '是' : m.label, mid: (m.bid + m.ask) / 2 })) })) } : { on: false, events: [] }),
@@ -157,25 +157,30 @@ const routes = {
     const whole = openable(e), opened = whole.map((m) => own.get(m.id)).map((id) => id && engine.market(id).group_id).find(Boolean) ?? null;
     return { me: me(u), slug: e.slug, title: e.title, category: e.category, exclusive: e.exclusive, groupId: opened, canOpenAll: !opened && whole.length > 1, openCount: whole.length, volume24h: e.volume24h, closesAt: Number.isFinite(e.closesAt) ? e.closesAt : null, updatedAt: polymarket.updatedAt, url: linkState(ctx) === 'ok' ? e.url : null, link: linkState(ctx),
       markets: e.markets.map(({ tokens, url, ...m }) => ({ ...m, ownId: own.get(m.id) ?? null, canOpen: m.outcomes[0] === 'Yes' && m.closesAt > Date.now() })) }; },
-  'GET /api/live/book': async (p, _, ctx) => { limit(`book:${ctx.ip}`, 90, MIN); if (!enabled('polymarket')) fail('Polymarket 行情已关闭'); try { return { book: await polymarket.book(String(p.id)) }; } catch { fail('暂时读不到 Polymarket 订单簿'); } },
-  'GET /api/portfolio': (_, u) => { needUser(u); return { me: me(u), profit: engine.profits().get(u.id)?.profit ?? 0,
+  'GET /api/live/book': async (p, _, ctx) => { limit(`book:${ctx.who}`, 90, MIN); if (!enabled('polymarket')) fail('Polymarket 行情已关闭'); try { return { book: await polymarket.book(String(p.id)) }; } catch { fail('暂时读不到 Polymarket 订单簿'); } },
+  'GET /api/portfolio': (_, u) => { needUser(u); return { me: me(u), profit: engine.profits(u.id).get(u.id)?.profit ?? 0,
     positions: q(`SELECT p.market_id,m.title,m.status,m.result,p.outcome,p.qty,p.reserved FROM positions p JOIN markets m ON m.id=p.market_id WHERE p.user_id=? AND p.qty>0 ORDER BY m.rowid`).all(u.id)
       .map((p) => ({ ...p, mid: engine.mid(p.market_id) })),
     orders: q(`SELECT o.id,o.market_id,m.title,o.action,o.outcome,o.price,o.qty,o.remaining,o.status,o.at,o.type,o.cost FROM orders o JOIN markets m ON m.id=o.market_id WHERE o.user_id=? ORDER BY o.id DESC LIMIT 30`).all(u.id),
     ledger: q(`SELECT kind,ref,SUM(delta) delta,MAX(at) at FROM ledger WHERE account IN (?,?) GROUP BY tx HAVING SUM(delta)<>0 ORDER BY tx DESC LIMIT 30`).all(`user:${u.id}:available`, `user:${u.id}:reserved`) }; },
   'POST /api/register': async (b, _, ctx) => {
     if (!config.registration) fail('目前没有开放注册', 403);
-    limit(`reg-try:${ctx.ip}`, 20, 60 * MIN);
-    if (config.inviteCode && !timingSafeEqual(digest(b.invite), digest(config.inviteCode))) fail('邀请码不正确', 403);
-    if (limiter.full(`reg:${ctx.ip}`, 5) || limiter.full('reg-all', 300)) fail('注册太频繁，请一小时后再试', 429);
-    const id = await auth.register(b.name, b.password);
-    limiter.take(`reg:${ctx.ip}`, 5, 60 * MIN); limiter.take('reg-all', 300, 60 * MIN);
+    // 有邀请码把关时放宽同一网络的注册人数，方便在公司内部试用；猜邀请码仍然每小时最多错 20 次。
+    const perIp = config.inviteCode ? 50 : 5; limit(`reg-try:${ctx.ip}`, perIp * 4, 60 * MIN);
+    if (config.inviteCode) {
+      limit(`invite:${ctx.ip}`, 20, 60 * MIN); if (!timingSafeEqual(digest(b.invite), digest(config.inviteCode))) fail('邀请码不正确', 403);
+      limiter.giveBack(`invite:${ctx.ip}`);
+    }
+    // 先占名额再算密码哈希，否则同时发来的请求都能通过检查；没注册成就退回。
+    const slots = [[`reg:${ctx.ip}`, perIp], ['reg-all', 300]], taken = [], undo = () => taken.forEach((k) => limiter.giveBack(k));
+    for (const [k, max] of slots) { taken.push(k); if (!limiter.take(k, max, 60 * MIN)) { undo(); fail('注册太频繁，请一小时后再试', 429); } }
+    const id = await auth.register(b.name, b.password).catch((e) => { undo(); throw e; });
     setSession(ctx, auth.startSession(id)); return {}; },
   'POST /api/login': async (b, _, ctx) => {
     const wait = '尝试次数太多，请 15 分钟后再试', pair = `login:${ctx.ip}:${loginKey(b.name).slice(0, 40)}`;
     limit(`login:${ctx.ip}`, 40, 15 * MIN, wait); limit(pair, 8, 15 * MIN, wait);
     const token = await auth.login(b.name, b.password);
-    limiter.clear(pair); auth.logout(ctx.token); setSession(ctx, token); return {}; },
+    limiter.clear(pair); limiter.giveBack(`login:${ctx.ip}`); auth.logout(ctx.token); setSession(ctx, token); return {}; },
   'POST /api/logout': (_, __, ctx) => { auth.logout(ctx.token); setSession(ctx, ''); return {}; },
   'POST /api/password': async (b, u, ctx) => {
     limit(`password:${needUser(u).id}`, 8, 15 * MIN, '尝试次数太多，请 15 分钟后再试');
@@ -269,12 +274,14 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && !req.headers['content-type']?.startsWith('application/json')) return send(415, { error: '请求格式不正确' });
     // SameSite=Strict 之外再核对来源，防止别的网站冒用登录状态。
     if (req.method === 'POST' && req.headers.origin && !config.origins.has(req.headers.origin)) return send(403, { error: '请求来源不正确' });
-    const ip = clientIp(req, config); limit(`ip:${ip}`, 900, MIN);
+    const ip = clientIp(req, config); limit(`ip-all:${ip}`, 6000, MIN);
     const input = req.method === 'POST' ? await body(req) : Object.fromEntries(url.searchParams);
     const token = req.headers.cookie?.split(/;\s*/).find((c) => c.startsWith(`${COOKIE}=`))?.slice(COOKIE.length + 1), user = auth.user(token);
+    // 登录用户按账号计数，免得同一办公室的人互相挤占。
+    const who = user ? `user:${user.id}` : `ip:${ip}`; limit(`all:${who}`, user ? 600 : 900, MIN);
     if (user && req.method === 'POST') limit(`post:${user.id}`, 90, MIN);
     if (user?.mustChange && !['GET /api/state', 'POST /api/password', 'POST /api/logout'].includes(`${req.method} ${url.pathname}`)) fail('请先设置新密码', 403);
-    const ctx = { res, ip, token, country: config.cloudflare ? req.headers['cf-ipcountry']?.toUpperCase() : undefined };
+    const ctx = { res, ip, who, token, country: config.cloudflare ? req.headers['cf-ipcountry']?.toUpperCase() : undefined };
     send(200, await route(input, user, ctx));
   } catch (e) {
     if (e instanceof RuleError) return send(e.status ?? 400, { error: e.message });

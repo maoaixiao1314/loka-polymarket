@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline';
 import { Writable } from 'node:stream';
 import { Auth, loginKey } from './auth.js';
 import { listBackups, makeBackup, restoreBackup } from './backup.js';
-import { dbPath } from './config.js';
+import { config, dbPath } from './config.js';
 import { openDb } from './db.js';
 import { Engine, RuleError } from './engine.js';
 
@@ -23,7 +23,7 @@ try {
     if (old) await auth.setPassword(old.id, old.name, a); else await auth.register(arg, a, 'admin');
     engine.q('INSERT INTO admin_log (user_id,action,detail,at) SELECT user_id,?,?,? FROM credentials WHERE login=?').run(old ? '命令行重置管理员密码' : '命令行创建管理员', '', Date.now(), loginKey(arg));
     console.log(old ? `已重置管理员「${old.name}」的密码，原来的登录全部失效` : `已创建管理员「${arg}」`);
-  } else if (cmd === 'backup') console.log(`已备份：${await makeBackup(openDb(dbPath), dbPath)}`);
-  else if (cmd === 'restore' && arg) { restoreBackup(arg, dbPath); console.log(`已恢复。恢复前的数据保存在 ${dbPath}.before-restore`); }
+  } else if (cmd === 'backup') console.log(`已备份：${await makeBackup(openDb(dbPath), dbPath, { keep: config.backupKeep })}`);
+  else if (cmd === 'restore' && arg) { restoreBackup(arg, dbPath); console.log(`已恢复，所有人需要重新登录。恢复前的数据保存在 ${dbPath}.before-restore`); }
   else { console.log(`用法：\n  npm run admin -- 用户名      创建管理员，或重置管理员密码\n  npm run backup               立即备份\n  npm run restore -- 备份文件  恢复备份（先停止服务）\n现有备份：${listBackups(dbPath).join('、') || '无'}`); process.exitCode = 1; }
 } catch (e) { console.error(e instanceof RuleError ? e.message : `失败：${e.message}`); process.exitCode = 1; }

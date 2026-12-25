@@ -32,6 +32,8 @@ export function openDb(path) {
       id INTEGER PRIMARY KEY, tx INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT,
       account TEXT NOT NULL, delta INTEGER NOT NULL, at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS ledger_account ON ledger(account, id);
+    CREATE INDEX IF NOT EXISTS ledger_tx ON ledger(tx);
+    CREATE INDEX IF NOT EXISTS ledger_grant ON ledger(account, delta) WHERE kind='grant';
     CREATE TABLE IF NOT EXISTS positions (
       user_id TEXT NOT NULL REFERENCES users(id), market_id TEXT NOT NULL REFERENCES markets(id),
       outcome TEXT NOT NULL CHECK (outcome IN ('yes','no')),
@@ -81,7 +83,7 @@ export function openDb(path) {
   // 旧数据库补上后来新增的列。
   const add = (table, column, type) => { if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`); };
   add('markets', 'group_id', 'TEXT REFERENCES groups(id)'); add('markets', 'label', 'TEXT');
-  add('orders', 'type', `TEXT NOT NULL DEFAULT 'limit'`); add('orders', 'cost', 'INTEGER');
+  add('orders', 'type', `TEXT NOT NULL DEFAULT 'limit'`); add('orders', 'cost', 'INTEGER'); add('appeals', 'result', 'TEXT');
   db.exec(`CREATE INDEX IF NOT EXISTS markets_group ON markets(group_id);
     UPDATE markets SET category='财经' WHERE category='宏观'; UPDATE markets SET category='其他' WHERE category IN ('本站专属','聚合事件');`);
   return db;

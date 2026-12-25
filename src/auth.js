@@ -25,7 +25,8 @@ export const normalize = (v) => (typeof v === 'string' ? v.normalize('NFKC').tri
 export const loginKey = (v) => normalize(v).toLowerCase();
 export function checkName(v) {
   const name = normalize(v);
-  if (!/^[\p{L}\p{N}_-]{2,20}$/u.test(name)) fail('用户名需为 2 到 20 个字，只能用文字、数字、下划线和短横线');
+  // 隐形字符能让两个名字看起来一样，用来冒充别人。
+  if (!/^[\p{L}\p{N}_-]{2,20}$/u.test(name) || /\p{Default_Ignorable_Code_Point}/u.test(name)) fail('用户名需为 2 到 20 个字，只能用文字、数字、下划线和短横线');
   return name;
 }
 export function checkPassword(v, name) {

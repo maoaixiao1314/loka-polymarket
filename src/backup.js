@@ -27,11 +27,18 @@ export function listBackups(dbPath) {
 export function restoreBackup(file, dbPath) {
   if (!existsSync(file)) throw new Error(`找不到备份文件：${file}`);
   if (!check(file)) throw new Error('备份文件已损坏或不是本站的备份');
+  // 先把恢复用的文件准备好，再动现有数据库。旧的登录全部作废，免得已停用或改过密码的登录又能用。
+  const tmp = `${dbPath}.restoring`, side = ['-wal', '-shm'];
+  for (const s of ['', ...side]) rmSync(tmp + s, { force: true });
+  copyFileSync(file, tmp);
+  const next = new DatabaseSync(tmp);
+  try { next.exec('PRAGMA journal_mode=DELETE; DELETE FROM sessions'); } finally { next.close(); }
   if (existsSync(dbPath)) {
     const db = new DatabaseSync(dbPath);
-    // 有别的进程开着数据库时，这一步会失败，防止边运行边覆盖。
-    try { db.exec('PRAGMA journal_mode=DELETE'); } catch { throw new Error('服务还在运行，请先停止再恢复'); } finally { db.close(); }
-    copyFileSync(dbPath, `${dbPath}.before-restore`);
+    // 有别的进程开着数据库时，这一步会报忙（5）或锁定（6），防止边运行边覆盖。其他错误说明文件已损坏，继续恢复。
+    try { db.exec('PRAGMA journal_mode=DELETE'); } catch (e) { if ([5, 6].includes(e.errcode & 0xff)) { rmSync(tmp); throw new Error('服务还在运行，请先停止再恢复'); } } finally { db.close(); }
+    for (const s of ['', ...side]) { rmSync(`${dbPath}.before-restore${s}`, { force: true }); if (existsSync(dbPath + s)) copyFileSync(dbPath + s, `${dbPath}.before-restore${s}`); }
   }
-  const tmp = `${dbPath}.restoring`; copyFileSync(file, tmp); renameSync(tmp, dbPath);
+  for (const s of side) rmSync(dbPath + s, { force: true });
+  renameSync(tmp, dbPath);
 }
